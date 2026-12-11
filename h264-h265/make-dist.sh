@@ -34,6 +34,8 @@ install -m 0755 "$ROOT/injector/bin/libchrome_hevc_delegate_scout.so" \
   "$PKG/injector/bin/libchrome_hevc_delegate_scout.so"
 install -m 0755 "$ROOT/injector/tools/probe_version_offsets.py" \
   "$PKG/injector/tools/probe_version_offsets.py"
+install -m 0755 "$ROOT/injector/tools/prepare_chrome158.py" \
+  "$PKG/injector/tools/prepare_chrome158.py"
 install -m 0755 "$ROOT/delegate-injection/bin/libh265_delegate_bundle_probe.so" \
   "$PKG/delegate-injection/bin/libh265_delegate_bundle_probe.so"
 

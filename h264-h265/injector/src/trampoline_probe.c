@@ -107,6 +107,7 @@ static void* g_vaapi_create_trampoline;
 static void* g_h264_delegate_ctor_trampoline;
 static int g_log_fd = -1;
 static __thread int g_next_delegate_should_be_h265;
+static int g_chrome158_abi;
 
 extern void* _Znwm(size_t size);
 
@@ -905,7 +906,7 @@ struct StdVectorLayout {
   uint8_t* cap;
 };
 
-__attribute__((used, noinline)) static void postprocess_supported_profiles(
+static void postprocess_supported_profiles_legacy(
     void* ret) {
   static const char kHit[] = "hit VEA GetSupportedProfiles postprocess\n";
   probe_log_fast(kHit, sizeof(kHit) - 1);
@@ -1005,6 +1006,26 @@ __attribute__((used, noinline)) static void postprocess_supported_profiles(
   probe_log_fast(kSpoofed, sizeof(kSpoofed) - 1);
 }
 
+__attribute__((used, noinline)) static void postprocess_supported_profiles(void* ret) {
+  if (!g_chrome158_abi) {
+    postprocess_supported_profiles_legacy(ret);
+    return;
+  }
+  // Chrome 158's libc++ stores vector sizes, not end/capacity pointers.
+  uintptr_t* words = ret;
+  if (!words || words[1] > words[2] || words[2] > 1024 || !words[0]) {
+    probe_log("invalid Chrome 158 supported-profile vector");
+    return;
+  }
+  struct StdVectorLayout legacy = {
+      (uint8_t*)words[0], (uint8_t*)words[0] + words[1] * SUPPORTED_PROFILE_SIZE,
+      (uint8_t*)words[0] + words[2] * SUPPORTED_PROFILE_SIZE};
+  postprocess_supported_profiles_legacy(&legacy);
+  words[0] = (uintptr_t)legacy.begin;
+  words[1] = (legacy.end - legacy.begin) / SUPPORTED_PROFILE_SIZE;
+  words[2] = (legacy.cap - legacy.begin) / SUPPORTED_PROFILE_SIZE;
+}
+
 static int install_get_supported_profiles_hook(uint8_t* target) {
   uint8_t expected[PATCH_SIZE_GET_SUPPORTED_PROFILES] = {
       0x55,                          // push rbp
@@ -1051,7 +1072,7 @@ __attribute__((used, noinline)) static void* create_for_video_codec_hook(
   }
 
   const char* retry = getenv("CHROME_HEVC_TRAMPOLINE_RETRY_HEVC_CQP");
-  if (ret && status != 0 && profile == 16 && mode != 2 && retry &&
+  if (ret && status != 0 && profile == 16 && (mode == 1 || mode == 3) && retry &&
       strcmp(retry, "1") == 0) {
     static const char kRetry[] = "retrying HEVC CreateForVideoCodec as CQP\n";
     probe_log_fast(kRetry, sizeof(kRetry) - 1);
@@ -1069,7 +1090,8 @@ __attribute__((used, noinline)) static void* create_for_video_codec_hook(
 
   const char* replace_delegate =
       getenv("CHROME_HEVC_TRAMPOLINE_REPLACE_H264_DELEGATE_WITH_H265");
-  if (ret && status == 0 && profile == 16 && replace_delegate &&
+  if (ret && status == 0 && profile == 16 && mode >= 1 && mode <= 3 &&
+      replace_delegate &&
       strcmp(replace_delegate, "1") == 0) {
     g_next_delegate_should_be_h265 = 1;
     static const char kNext[] = "next H264 delegate ctor will construct H265\n";
@@ -1124,7 +1146,7 @@ __attribute__((used, noinline)) static void* vaapi_create_hook(
   }
 
   const char* retry = getenv("CHROME_HEVC_TRAMPOLINE_RETRY_HEVC_CQP");
-  if (ret && status != 0 && va_profile == 17 && mode != 2 && retry &&
+  if (ret && status != 0 && va_profile == 17 && (mode == 1 || mode == 3) && retry &&
       strcmp(retry, "1") == 0) {
     static const char kRetry[] = "retrying HEVC VaapiWrapper::Create as CQP\n";
     probe_log_fast(kRetry, sizeof(kRetry) - 1);
@@ -1466,6 +1488,37 @@ typedef void (*H264DelegateCtorFn)(void* self,
                                    void* vaapi_wrapper,
                                    void* error_cb);
 
+static void chrome158_svc_resolutions(void* ret, void* self) {
+  void** vtable = *(void***)self;
+  uint64_t (*coded_size)(void*) = (uint64_t (*)(void*))vtable[4];
+  uint64_t* size = _Znwm(sizeof(*size));
+  *size = coded_size(self);
+  uintptr_t* words = ret;
+  words[0] = (uintptr_t)size;
+  words[1] = 1;
+  words[2] = 1;
+}
+
+static int chrome158_delegate_initialize(void* self, const void* config,
+                                         const void* delegate_config) {
+  int32_t width, height;
+  memcpy(&width, (const uint8_t*)config + 4, sizeof(width));
+  memcpy(&height, (const uint8_t*)config + 8, sizeof(height));
+  if (width <= 0 || height <= 0 || width % 8 || height % 8) {
+    probe_log("Chrome 158 HEVC requires dimensions divisible by 8: %dx%d",
+              width, height);
+    return 0;
+  }
+  // The legacy factory scans 512 bytes. Supply owned, zero-filled storage,
+  // not an over-read of Chrome's smaller Config or its new vector layout.
+  uint64_t local_config[64] = {0};
+  memcpy(local_config, config, 0x38);
+  void** vtable = *(void***)self;
+  int (*initialize)(void*, const void*, const void*) =
+      (int (*)(void*, const void*, const void*))vtable[62];
+  return initialize(self, local_config, delegate_config);
+}
+
 __attribute__((used, noinline)) static void* h264_delegate_ctor_hook(
     void* self,
     void* vaapi_wrapper,
@@ -1504,6 +1557,13 @@ __attribute__((used, noinline)) static void* h264_delegate_ctor_hook(
         (void)ignored;
       }
       if (out) {
+        if (g_chrome158_abi) {
+          // The factory owns a writable 64-entry vtable copy per delegate.
+          void** vtable = *(void***)out;
+          vtable[62] = vtable[2];
+          vtable[2] = (void*)chrome158_delegate_initialize;
+          vtable[7] = (void*)chrome158_svc_resolutions;
+        }
         install_crash_logger();
         return out;
       }
@@ -1847,6 +1907,72 @@ static int install_ctor_hook(uint8_t* target) {
                                &g_ctor_trampoline, "VEA constructor");
 }
 
+__attribute__((used)) static uintptr_t g_chrome158_profile_resume;
+__attribute__((used)) static uintptr_t g_chrome158_profile_create;
+static void* g_chrome158_profile_trampoline;
+
+__attribute__((naked)) static void chrome158_profile_table_hook(void) {
+  __asm__ volatile(
+      "cmp $2, %r12d\n"
+      "jne 1f\n"
+      "cmp $17, %r14d\n"
+      "jne 1f\n"
+      "jmp *g_chrome158_profile_create(%rip)\n"
+      "1: cmp $5, %r12d\n"
+      "jae 2f\n"
+      "mov %r12d, %eax\n"
+      "jmp *g_chrome158_profile_resume(%rip)\n"
+      "2: ud2\n");
+}
+
+static void install_chrome158_hooks(uintptr_t base) {
+  // The launcher verifies the full source hash before preparing this runtime.
+  // All hook prologues must match before the first in-memory write.
+  static const uint8_t profiles[] = {
+      0x55, 0x48, 0x89, 0xe5, 0x53, 0x50, 0x48, 0x89, 0xfb,
+      0x48, 0x8b, 0x8e, 0x30, 0x03, 0x00, 0x00};
+  static const uint8_t create[] = {
+      0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x50,
+      0x4c, 0x89, 0xc3, 0x41, 0x89, 0xf6, 0x49, 0x89, 0xff};
+  static const uint8_t ctor[] = {
+      0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54,
+      0x53, 0x48, 0x83, 0xec, 0x10};
+  static const uint8_t job[] = {
+      0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55,
+      0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x78};
+  static const uint8_t profile_table[] = {
+      0x41, 0x83, 0xfc, 0x05, 0x0f, 0x83, 0xb1, 0x01, 0x00, 0x00,
+      0x44, 0x89, 0xe0};
+  if (memcmp((void*)(base + 0xa341ca0), profiles, sizeof(profiles)) ||
+      memcmp((void*)(base + 0xa355d80), create, sizeof(create)) ||
+      memcmp((void*)(base + 0xa336d60), ctor, sizeof(ctor)) ||
+      memcmp((void*)(base + 0xa347700), job, sizeof(job)) ||
+      memcmp((void*)(base + 0xa355808), profile_table, sizeof(profile_table)) ||
+      memcmp((void*)(base + 0xa34258c), "\xb8\xc2\x05\x00\x00", 5)) {
+    probe_log("Chrome 158 runtime validation failed; refusing hooks");
+    _exit(126);
+  }
+  g_chrome158_profile_resume = base + 0xa355815;
+  g_chrome158_profile_create = base + 0xa355885;
+  if (!install_abs_jump_hook((uint8_t*)(base + 0xa341ca0), profiles,
+                             sizeof(profiles), (void*)get_supported_profiles_hook,
+                             &g_get_supported_profiles_trampoline,
+                             "Chrome 158 GetSupportedProfiles") ||
+      !install_create_for_video_codec_hook((uint8_t*)(base + 0xa355d80)) ||
+      !install_h264_delegate_ctor_hook((uint8_t*)(base + 0xa336d60)) ||
+      !install_create_encode_job_hook((uint8_t*)(base + 0xa347700)) ||
+      !install_abs_jump_hook((uint8_t*)(base + 0xa355808), profile_table,
+                             sizeof(profile_table),
+                             (void*)chrome158_profile_table_hook,
+                             &g_chrome158_profile_trampoline,
+                             "Chrome 158 HEVC CQP capability lookup")) {
+    probe_log("Chrome 158 hook installation failed");
+    _exit(126);
+  }
+  install_crash_logger();
+  probe_log("Chrome 158 hooks ready");
+}
+
 __attribute__((constructor)) static void init(void) {
   probe_log("loaded");
 
@@ -1860,6 +1986,15 @@ __attribute__((constructor)) static void init(void) {
     return;
   }
   probe_log("chrome_base=%p", (void*)base);
+
+  const char* abi = getenv("CHROME_HEVC_TRAMPOLINE_ABI");
+  if (abi && strcmp(abi, "158") == 0) {
+    g_chrome158_abi = 1;
+    if (can_install_patch_in_this_process()) {
+      install_chrome158_hooks(base);
+    }
+    return;
+  }
 
   const char* force_cpu_input =
       getenv("CHROME_HEVC_TRAMPOLINE_FORCE_CPU_INPUT");

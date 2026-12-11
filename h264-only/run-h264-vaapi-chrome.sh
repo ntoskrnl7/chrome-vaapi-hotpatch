@@ -61,6 +61,7 @@ features=AcceleratedVideoEncoder
 gpu_args=()
 case "${driver,,}" in
   *nvidia*|*nvdec*|*nvenc*|nv)
+    export NVD_ENABLE_NVENC="${NVD_ENABLE_NVENC-1}"
     if [[ "${CHROME_H264_SET_LIBVA_DRIVER_NAME:-1}" == 1 ]]; then
       export LIBVA_DRIVER_NAME=nvidia
     fi

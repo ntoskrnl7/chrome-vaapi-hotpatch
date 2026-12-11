@@ -17,7 +17,14 @@ HEVC side of this combined runtime. They do not mean the package is H.265-only.
 ```
 
 This default launcher auto-detects Chrome's major version and only runs on
-tested versions. Current supported majors are `146`, `147`, `148`, and `149`.
+tested versions. Current supported majors are `146`, `147`, `148`, `149`, and `158`.
+
+For 158, only Linux x86-64 **158.0.8127.36** is accepted, using a full source
+SHA-256 check and a separately patched runtime copy. Unknown builds are rejected
+even with the experimental wrapper. HEVC Main requires width and height divisible
+by 8; other sizes are rejected to avoid the legacy delegate's cropping issue.
+H.264 and HEVC encode/decode round trips passed on RTX A2000 / NVIDIA 580.196.07
+with Wayland/ANGLE OpenGL. Other GPUs and display backends remain unverified.
 
 Version-pinned launchers are also provided:
 
@@ -87,6 +94,7 @@ or `nvenc`, or when `vainfo` reports `NVDEC`, `NVENC`, or `NVIDIA`.
 In NVIDIA mode the launcher:
 
 - sets `LIBVA_DRIVER_NAME=nvidia` by default;
+- defaults `NVD_ENABLE_NVENC=1`, preserving an explicitly set value;
 - enables `VaapiIgnoreDriverChecks` and `VaapiOnNvidiaGPUs`;
 - passes `--ignore-gpu-blocklist`;
 - enables `CHROME_HEVC_TRAMPOLINE_RETRY_HEVC_CQP=1`.
@@ -149,13 +157,16 @@ run-chrome-h264-h265-vaapi-experimental.sh
 injector/bin/libchrome_hevc_trampoline_probe.so
 injector/bin/libchrome_hevc_delegate_scout.so
 injector/tools/probe_version_offsets.py
+injector/tools/prepare_chrome158.py
 delegate-injection/bin/libh265_delegate_bundle_probe.so
 ```
 
 ## Notes
 
 - Tested with Google Chrome `146.0.7680.177`, `147.0.7727.137`, and
-  `148.0.7778.96 beta`, and `149.0.7815.2 dev` on Linux x86_64.
+  `148.0.7778.96 beta`, `149.0.7815.2 dev`, and `158.0.8127.36` on Linux x86_64.
+- HEVC injection relaxes selected delegate CFI checks. This experimental path
+  is not security-equivalent to an upstream Chromium encoder implementation.
 - Includes HEVC delegate injection plus H.264 path preparation hooks used by
   the HEVC runtime. H.264-only users should use the H.264 package.
 - Newer untested Chrome majors are not enabled in the default launcher.
