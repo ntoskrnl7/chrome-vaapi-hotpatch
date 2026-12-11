@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import re
 import shutil
 import stat
 import struct
@@ -125,6 +126,8 @@ def find_function_bounds(text, text_vaddr, hit_vaddr):
 
 
 def patch_bytes(buf, off, old, new, name, report):
+    if len(old) != len(new):
+        fail(f"{name}: replacement must preserve instruction length")
     got = bytes(buf[off:off + len(old)])
     if got != old:
         fail(
@@ -146,26 +149,28 @@ def find_input_preference_patch(text, text_vaddr, encode_start_vaddr):
     lo = max(0, encode_start_vaddr - text_vaddr - 0x6000)
     hi = encode_start_vaddr - text_vaddr
     window = text[lo:hi]
-    mov = b"\x41\xc7\x86"
     hits = []
-    start = 0
-    while True:
-        i = window.find(mov, start)
-        if i < 0:
-            break
-        if i + 11 <= len(window):
-            field_off = window[i + 3:i + 7]
-            imm = window[i + 7:i + 11]
-            cmp_pat = b"\x41\x83\xbe" + field_off + b"\x00"
-            prev = window[max(0, i - 48):i]
-            if imm == b"\x01\x00\x00\x00" and cmp_pat in prev:
-                hits.append(lo + i)
-        start = i + 1
+    for mov, compare in ((b"\x41\xc7\x86", b"\x41\x83\xbe"),
+                         (b"\xc7\x83", b"\x83\xbb")):
+        start = 0
+        while True:
+            i = window.find(mov, start)
+            if i < 0:
+                break
+            size = len(mov) + 8
+            if i + size <= len(window):
+                field_off = window[i + len(mov):i + len(mov) + 4]
+                imm = window[i + size - 4:i + size]
+                cmp_pat = compare + field_off + b"\x00"
+                prev = window[max(0, i - 48):i]
+                if imm == b"\x01\x00\x00\x00" and cmp_pat in prev:
+                    hits.append((lo + i, size))
+            start = i + 1
     if len(hits) != 1:
         fail(f"expected one input_buffer_preference patch site, found {len(hits)}")
-    off_in_text = hits[0]
-    old = text[off_in_text:off_in_text + 11]
-    new = old[:7] + struct.pack("<I", CPU_INPUT_KIND)
+    off_in_text, size = hits[0]
+    old = text[off_in_text:off_in_text + size]
+    new = old[:-4] + struct.pack("<I", CPU_INPUT_KIND)
     return text_vaddr + off_in_text, old, new
 
 
@@ -254,6 +259,65 @@ def find_prepare_cpu_patches(data, sections, text, text_vaddr):
     ]
 
 
+def find_shared_format_patches(text, text_vaddr, encode_start, prepare_body):
+    """Chrome 158 shares input_pixel_format_ between config and CPU frames.
+
+    Keep allocation, conversion and VEA configuration in agreement by setting
+    that field once. GPU-format validation is irrelevant for forced CPU input;
+    retain profile, dimensions, bit-depth and rate-control validation.
+    """
+    lo = max(0, encode_start - text_vaddr - 0x6000)
+    hi = encode_start - text_vaddr
+    window = text[lo:hi]
+    pattern = re.compile(
+        rb"\xe8(.{4})\x89\x83(.{4})\x48\x8b\x93(.{4})"
+        rb"\x48\x85\xd2\x0f\x84(.{4})", re.DOTALL)
+    candidates = []
+    for match in pattern.finditer(window):
+        field = match.group(2)
+        if prepare_body.count(b"\x41\x8b\xb4\x24" + field) != 1:
+            continue
+        if prepare_body.count(b"\x41\x8b\xbc\x24" + field) != 2:
+            continue
+        call = lo + match.start()
+        target = call + 5 + struct.unpack("<i", match.group(1))[0]
+        if not 0 <= target < len(text):
+            continue
+        branch = call + 21
+        fallback = branch + 6 + struct.unpack("<i", match.group(4))[0]
+        if not branch < fallback < hi or text[fallback:fallback + 3] != b"\x83\xf8\x06":
+            continue
+        config_calls = []
+        for site, callee in iter_call_targets(text, text_vaddr,
+                                              text_vaddr + fallback, encode_start):
+            site_off = site - text_vaddr
+            if b"\x8b\x8b" + field not in text[max(lo, site_off - 32):site_off]:
+                continue
+            if not text_vaddr <= callee < text_vaddr + len(text):
+                continue
+            start, end = find_function_bounds(text, text_vaddr, callee)
+            body = text[start - text_vaddr:end - text_vaddr]
+            storage = b"\x41\xc7\x46\x20\x01\x00\x00\x00"
+            if body.count(storage) != 1 or b"\x44\x89\xe6" not in body:
+                continue
+            config_calls.append(start - text_vaddr + body.index(storage))
+        if len(config_calls) == 1:
+            candidates.append((call, branch, fallback, config_calls[0]))
+    if len(candidates) != 1:
+        fail(f"expected one shared input-format path, found {len(candidates)}")
+    call, branch, fallback, storage = candidates[0]
+    return [
+        (text_vaddr + call, text[call:call + 5], b"\xb8\x01\x00\x00\x00",
+         "shared CPU/config input format -> I420"),
+        (text_vaddr + branch, text[branch:branch + 6],
+         b"\xe9" + struct.pack("<i", fallback - branch - 5) + b"\x90",
+         "CPU input skips GPU-only pixel-format list"),
+        (text_vaddr + storage, text[storage:storage + 8],
+         text[storage:storage + 4] + struct.pack("<I", SHMEM_STORAGE_TYPE),
+         "VEA Config storage_type GpuMemoryBuffer -> Shmem"),
+    ]
+
+
 def discover_patches(data, sections):
     text_sec = sections[".text"]
     text_vaddr = text_sec["vaddr"]
@@ -269,8 +333,17 @@ def discover_patches(data, sections):
     patches = []
     vaddr, old, new = find_input_preference_patch(text, text_vaddr, encode_lo)
     patches.append((vaddr, old, new, "input_buffer_preference GpuMemBuf -> CpuMemBuf"))
-    patches.extend(find_setup_config_patches(text, text_vaddr, encode_lo))
-    patches.extend(find_prepare_cpu_patches(data, sections, text, text_vaddr))
+    if old.startswith(b"\xc7\x83"):
+        trace_off = find_one(data, PREPARE_CPU_TRACE, "PrepareCpuFrame trace string")
+        refs = find_lea_xrefs(text, text_vaddr, off_to_vaddr(sections, trace_off))
+        if len(refs) != 1:
+            fail(f"expected one PrepareCpuFrame trace xref, found {len(refs)}")
+        start, end = find_function_bounds(text, text_vaddr, refs[0])
+        patches.extend(find_shared_format_patches(
+            text, text_vaddr, encode_lo, text[start - text_vaddr:end - text_vaddr]))
+    else:
+        patches.extend(find_setup_config_patches(text, text_vaddr, encode_lo))
+        patches.extend(find_prepare_cpu_patches(data, sections, text, text_vaddr))
 
     return {
         "encode_function": {"start": f"0x{encode_lo:x}", "end": f"0x{encode_hi:x}"},

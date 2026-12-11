@@ -18,7 +18,7 @@ SO="$ROOT/injector/bin/libchrome_hevc_trampoline_probe.so"
 SCOUT_SO="$ROOT/injector/bin/libchrome_hevc_delegate_scout.so"
 DELEGATE_SO="$ROOT/delegate-injection/bin/libh265_delegate_bundle_probe.so"
 OFFSET_PROBE="$ROOT/injector/tools/probe_version_offsets.py"
-SUPPORTED_MAJORS="${CHROME_H265_SUPPORTED_MAJORS:-146 147 148 149}"
+SUPPORTED_MAJORS="${CHROME_H265_SUPPORTED_MAJORS:-146 147 148 149 158}"
 
 detect_vaapi_driver_mode() {
   local requested="${CHROME_H265_VAAPI_DRIVER:-auto}"
@@ -121,6 +121,7 @@ rm -f "$LOG" "$SCOUT_LOG" "$CHROME_LOG" "$LAUNCHER_LOG" "$OFFSETS_LOG" "$OFFSETS
 
 VAAPI_DRIVER_MODE="$(detect_vaapi_driver_mode)"
 if [[ "$VAAPI_DRIVER_MODE" == "nvidia" ]]; then
+  export NVD_ENABLE_NVENC="${NVD_ENABLE_NVENC-1}"
   if [[ "${CHROME_H265_SET_LIBVA_DRIVER_NAME:-1}" == "1" ]]; then
     export LIBVA_DRIVER_NAME=nvidia
   fi
@@ -134,7 +135,10 @@ if [[ "$VAAPI_DRIVER_MODE" == "nvidia" ]]; then
 fi
 FEATURES="$(feature_arg)"
 
-if [[ "${CHROME_H265_AUTO_OFFSETS:-1}" == "1" && -x "$OFFSET_PROBE" ]]; then
+if [[ "$CHROME_MAJOR" == 158 ]]; then
+  CHROME="$(python3 "$ROOT/injector/tools/prepare_chrome158.py" "$CHROME" "$RUNTIME")"
+  export CHROME_HEVC_TRAMPOLINE_ABI=158
+elif [[ "${CHROME_H265_AUTO_OFFSETS:-1}" == "1" && -x "$OFFSET_PROBE" ]]; then
   "$OFFSET_PROBE" --env "$CHROME" >"$OFFSETS_LOG" 2>"$OFFSETS_ERR" || true
   while IFS= read -r line; do
     [[ "$line" == export\ CHROME_HEVC_OFF_* ]] || continue
@@ -149,6 +153,7 @@ fi
 
 PRELOAD="${CHROME_HEVC_PRELOAD:-$SO:$DELEGATE_SO:$SCOUT_SO}"
 COMMON_ENV=(
+  "CHROME_HEVC_TRAMPOLINE_ABI=${CHROME_HEVC_TRAMPOLINE_ABI:-legacy}"
   "CHROME_HEVC_DELEGATE_SCOUT_LOG=$SCOUT_LOG"
   "CHROME_HEVC_TRAMPOLINE_PROBE_LOG=$LOG"
   "CHROME_HEVC_TRAMPOLINE_CHROME_PATH=$CHROME"

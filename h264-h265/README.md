@@ -68,10 +68,19 @@ Verified baseline:
 Tested Chrome major versions for the packaged launcher:
 
 ```text
-146 147 148 149
+146 147 148 149 158
 ```
 
 Use the experimental wrapper only while validating a new Chrome version.
+
+Chrome 158 support is pinned to Linux x86-64 **158.0.8127.36** by full source
+SHA-256. It uses a separately patched copy and explicit bridges for the new
+libc++ vector layout; it does not use the older offset relocation guesses.
+The existing HEVC delegate bundle is reused. NVIDIA H.264 and HEVC Main were
+verified on RTX A2000 / driver 580.196.07 with Wayland/ANGLE OpenGL; see the
+[root validation summary](../README.md#chrome-158). Other 158 builds are refused.
+For HEVC, width and height must be divisible by 8; unsupported sizes fail
+initialization rather than returning an incorrectly padded stream.
 
 ## Usage
 

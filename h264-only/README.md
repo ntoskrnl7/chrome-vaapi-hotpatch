@@ -16,6 +16,7 @@ Verified channels:
 | Stable | 146.0.7680.177 | PASS |
 | Beta | 148.0.7778.96 | PASS |
 | Dev | 149.0.7815.2 | PASS |
+| Stable | 158.0.8127.36 | PASS (RTX A2000, Wayland/ANGLE OpenGL) |
 
 The tested path requires:
 
@@ -91,6 +92,12 @@ setup away from Chrome's GPU-memory-buffer input path:
 The current patcher does not hardcode the addresses. It finds the encode and
 CPU-frame-preparation paths from trace strings and nearby opcode patterns, then
 writes a JSON report next to the patched binary.
+
+Chrome 158 shares `input_pixel_format_` between VEA configuration and CPU frame
+allocation. Its four-site patch sets that field to I420, selects CPU/shared-memory
+input, and skips the GPU-only pixel-format list check. The patcher verifies that
+configuration and allocation read the same field and rejects ambiguous matches.
+The earlier five-site path is retained for older builds.
 
 Example report from Chrome stable `146.0.7680.177`:
 

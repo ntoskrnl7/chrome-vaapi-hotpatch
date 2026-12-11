@@ -1,0 +1,26 @@
+name: CPU regression tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v6
+      - name: Test patchers and launchers
+        run: python3 -m unittest discover -s tests -v
+      - name: Test injector ABI and packed headers
+        run: make -C h264-h265/injector check CC=${{ matrix.cc }}
+      - name: Check ABI bridges with sanitizers
+        run: |
+          ${{ matrix.cc }} -O1 -g -fPIC -fsanitize=address,undefined \
+            -o /tmp/test-chrome158-abi h264-h265/injector/tests/test-chrome158-abi.c -ldl
+          /tmp/test-chrome158-abi

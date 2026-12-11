@@ -7,6 +7,38 @@ and HEVC decode verification.
 The scripts run copied or injected runtime paths. They do not overwrite the
 system Chrome binary.
 
+## Chrome 158
+
+Linux x86-64 Chrome **158.0.8127.36** is verified on an RTX A2000 with NVIDIA
+580.196.07 and the `nvidia-vaapi-driver` review build `4bb5895`, using Wayland
+and ANGLE OpenGL:
+
+```bash
+LIBVA_DRIVER_NAME=nvidia \
+LIBVA_DRIVERS_PATH=/path/to/nvidia-vaapi-driver/build \
+  ./run-h264-h265-vaapi.sh --ozone-platform=wayland --use-gl=angle --use-angle=gl
+```
+
+- H.264: 640x360, 1920x1080, 1600x900, and 638x358 passed 120-frame
+  hardware encode/decode round trips with the dedicated launcher. The combined
+  launcher also passed these sizes with 30 frames each.
+- HEVC Main: 640x360, 1920x1080, and 1520x608 passed 120-frame round trips,
+  including delta frames. Both codecs also passed FFmpeg software and VA-API
+  decoding, with the expected dimensions and frame counts.
+- HEVC currently requires width and height divisible by 8. The legacy
+  delegate's cropping issue is not fixed; the 158 bridge rejects sizes such as
+  638x358 instead of returning a padded, incorrectly sized stream.
+
+The combined runtime checks the complete source binary SHA-256 and patches a
+separate copy. Only this exact 158 build is accepted; other 158 updates need a
+reviewed manifest, even with `CHROME_H265_ALLOW_UNTESTED=1`. The H.264-only
+patcher remains pattern-based. Intel, 10-bit HEVC, other display backends,
+long-running workloads, and other 158 builds have not been validated here.
+
+HEVC injection relaxes selected Chrome delegate CFI checks to permit the
+external encoder. It remains an experimental runtime, not a security-equivalent
+replacement for an upstream Chromium implementation.
+
 ## Quick Answer
 
 Most users should start from the repository root:
@@ -118,6 +150,11 @@ In NVIDIA mode, both launchers add `VaapiOnNvidiaGPUs`,
 Chrome open the NVIDIA render node; it does not add encoding support to the
 driver. The H.264-only launcher detects `LIBVA_DRIVER_NAME` or `vainfo`, or can
 be selected explicitly with `CHROME_H264_VAAPI_DRIVER=nvidia`.
+
+Both NVIDIA launchers default `NVD_ENABLE_NVENC=1` for the experimental driver's
+explicit encoding opt-in. An existing value, including `0` or an empty value,
+is preserved. Intel mode does not set it. Use `NVD_ENABLE_NVENC=1 vainfo` with
+the same libva environment when checking encode capabilities outside the launcher.
 
 The combined runtime negotiates HEVC packed headers using the driver's reported
 capabilities. It does not request packed slice headers from NVENC when only

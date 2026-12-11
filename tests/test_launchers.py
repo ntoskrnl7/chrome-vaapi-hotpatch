@@ -29,10 +29,11 @@ class LauncherTests(unittest.TestCase):
                 "make": "exit 0",
                 "vainfo": 'echo "${MOCK_VAINFO:-Intel iHD driver}"',
                 "chrome": '''if [[ "${1:-}" == --version ]]; then
-  echo 'Google Chrome 148.0.7778.96'
+  echo "Google Chrome ${MOCK_CHROME_VERSION:-148.0.7778.96}"
 else
   printf '%s\\n' "$@" >"$CAPTURE"
   printf 'packed=%s\\n' "${CHROME_HEVC_SCOUT_APPEND_HEVC_PACKED_HEADERS:-unset}" >>"$CAPTURE"
+  printf 'nvenc=%s\\n' "${NVD_ENABLE_NVENC-unset}" >>"$CAPTURE"
 fi''',
             }.items():
                 path = mock_bin / name
@@ -41,6 +42,9 @@ fi''',
             runtime = root / "runtime"
             (runtime / "chrome-dir").mkdir(parents=True)
             shutil.copy2(mock_bin / "chrome", runtime / "chrome-dir/chrome")
+            helper = root / "h264-h265/injector/tools/prepare_chrome158.py"
+            helper.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / "h264-h265/injector/tools/prepare_chrome158.py", helper)
             for relative in (
                 "injector/bin/libchrome_hevc_trampoline_probe.so",
                 "injector/bin/libchrome_hevc_delegate_scout.so",
@@ -50,7 +54,7 @@ fi''',
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.symlink_to("/bin/true")
             env = {key: value for key, value in os.environ.items()
-                   if not key.startswith(("CHROME_", "LIBVA_", "LD_PRELOAD"))}
+                   if not key.startswith(("CHROME_", "LIBVA_", "NVD_", "LD_PRELOAD"))}
             env.update({
                 "PATH": str(mock_bin) + os.pathsep + os.environ["PATH"],
                 "CHROME": str(mock_bin / "chrome"),
@@ -77,6 +81,7 @@ fi''',
                     self.assertIn("VaapiIgnoreDriverChecks", features)
                     self.assertIn("--ignore-gpu-blocklist", args)
                     self.assertIn("about:blank", args)
+                    self.assertIn("nvenc=1", args)
 
     def test_intel_unchanged(self):
         for launcher in LAUNCHERS:
@@ -84,6 +89,27 @@ fi''',
                 args = self.run_launcher(launcher, {"LIBVA_DRIVER_NAME": "iHD"})
                 self.assertIn("--enable-features=AcceleratedVideoEncoder", args)
                 self.assertNotIn("--ignore-gpu-blocklist", args)
+                self.assertIn("nvenc=unset", args)
+
+    def test_explicit_nvenc_opt_out(self):
+        for launcher in LAUNCHERS:
+            for value in ("0", ""):
+                with self.subTest(launcher=launcher, value=value):
+                    args = self.run_launcher(launcher, {
+                        "LIBVA_DRIVER_NAME": "nvidia", "NVD_ENABLE_NVENC": value,
+                    })
+                    self.assertIn("nvenc=" + value, args)
+
+    def test_chrome158_unknown_build_cannot_bypass_hash_check(self):
+        for launcher in LAUNCHERS[1:]:
+            with self.subTest(launcher=launcher):
+                with self.assertRaises(subprocess.CalledProcessError) as error:
+                    self.run_launcher(launcher, {
+                        "MOCK_CHROME_VERSION": "158.0.8127.36",
+                        "CHROME_H265_ALLOW_UNTESTED": "1",
+                    })
+                self.assertEqual(error.exception.returncode, 2)
+                self.assertIn("reviewed Linux x86-64 Chrome", error.exception.stderr)
 
     def test_feature_overrides(self):
         for launcher in LAUNCHERS:
